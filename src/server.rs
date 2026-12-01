@@ -4,6 +4,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::auth::{self, AuthConfig};
 use crate::connect;
+use crate::proxy::{self, ProxyConfig};
 
 /// Maximum length of the request line before returning 414.
 const MAX_REQUEST_LINE_BYTES: usize = 8192;
@@ -12,21 +13,31 @@ const MAX_REQUEST_LINE_BYTES: usize = 8192;
 const MAX_HTTP_REQUEST_BYTES: usize = 65536;
 
 /// Run the duct proxy server, binding to the given address.
-pub async fn run(addr: impl tokio::net::ToSocketAddrs, auth: Option<AuthConfig>) -> Result<()> {
+pub async fn run(
+    addr: impl tokio::net::ToSocketAddrs,
+    auth: Option<AuthConfig>,
+    proxy_config: ProxyConfig,
+) -> Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    run_from_listener(listener, auth).await
+    run_from_listener(listener, auth, proxy_config).await
 }
 
 /// Run the duct proxy server from an already-bound listener.
 /// Useful for tests that bind to a random port.
-pub async fn run_from_listener(listener: TcpListener, auth: Option<AuthConfig>) -> Result<()> {
+pub async fn run_from_listener(
+    listener: TcpListener,
+    auth: Option<AuthConfig>,
+    proxy_config: ProxyConfig,
+) -> Result<()> {
     tracing::info!("duct listening on {}", listener.local_addr()?);
+    let proxy_config = std::sync::Arc::new(proxy_config);
     loop {
         let (stream, peer_addr) = listener.accept().await?;
         tracing::debug!(%peer_addr, "new connection");
         let auth = auth.clone();
+        let proxy_config = proxy_config.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, auth.as_ref()).await {
+            if let Err(e) = handle_connection(stream, auth.as_ref(), &proxy_config).await {
                 tracing::warn!(%peer_addr, error = %e, "connection error");
             }
         });
@@ -107,7 +118,11 @@ async fn read_headers(stream: &mut TcpStream, max_bytes: usize) -> Result<Vec<u8
     Ok(buf)
 }
 
-async fn handle_connection(mut stream: TcpStream, auth: Option<&AuthConfig>) -> Result<()> {
+async fn handle_connection(
+    mut stream: TcpStream,
+    auth: Option<&AuthConfig>,
+    proxy_config: &ProxyConfig,
+) -> Result<()> {
     let line = read_line(&mut stream, MAX_REQUEST_LINE_BYTES)
         .await
         .context("failed to read request line")?;
@@ -123,6 +138,10 @@ async fn handle_connection(mut stream: TcpStream, auth: Option<&AuthConfig>) -> 
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
                 .await;
             return Ok(());
+        }
+        if uri.starts_with("/proxy/") || uri == "/proxy" {
+            let headers = read_headers(&mut stream, MAX_HTTP_REQUEST_BYTES).await?;
+            return proxy::handle_relay(stream, &line, &headers, proxy_config).await;
         }
         if uri.starts_with('/') && !uri.contains("://") {
             let _ = stream

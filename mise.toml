@@ -1,0 +1,5 @@
+# Rust 工具链由 mise 管理（与全局 ~/.config/mise/config.toml 的 rust 1.100.1 一致）。
+# components 必须显式声明，否则 mise 不会安装 fmt/clippy，cargo fmt/clippy gates 会失败。
+# 语义沿用同机 manifold/mise.toml 的写法。
+[tools]
+rust = { version = "1.100.1", components = ["rustfmt", "clippy"] }

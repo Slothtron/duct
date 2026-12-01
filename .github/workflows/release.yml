@@ -1,0 +1,73 @@
+name: release
+
+on:
+  # Manual dry run: builds and uploads the artifact, but does not publish a release.
+  workflow_dispatch:
+  # Real release: tag v<version>, e.g. v0.2.0.
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build static binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Verify static linkage
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/duct
+          file "$BIN"
+          if readelf -l "$BIN" | grep -q 'INTERP'; then
+            echo "::error::binary is dynamically linked (ELF INTERP present)" >&2
+            exit 1
+          fi
+
+      - name: Package
+        id: pkg
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          ASSET="duct-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          tar -czf "$ASSET" -C target/x86_64-unknown-linux-musl/release duct
+          sha256sum "$ASSET" > "${ASSET}.sha256"
+          cat "${ASSET}.sha256"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact (dispatch and tag runs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: duct-static-${{ steps.pkg.outputs.version }}
+          path: |
+            ${{ steps.pkg.outputs.asset }}
+            ${{ steps.pkg.outputs.asset }}.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSET: ${{ steps.pkg.outputs.asset }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "$ASSET" "${ASSET}.sha256" \
+            --title "duct ${GITHUB_REF_NAME}" \
+            --generate-notes

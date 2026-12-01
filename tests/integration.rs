@@ -1,4 +1,5 @@
 use duct::auth::AuthConfig;
+use duct::proxy::ProxyConfig;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
@@ -50,10 +51,18 @@ async fn start_duct() -> std::net::SocketAddr {
 
 /// Start a duct server with optional authentication.
 async fn start_duct_with_auth(auth: Option<AuthConfig>) -> std::net::SocketAddr {
+    start_duct_full(auth, ProxyConfig::default()).await
+}
+
+/// Start a duct server with auth and a /proxy routing table.
+async fn start_duct_full(
+    auth: Option<AuthConfig>,
+    proxy_config: ProxyConfig,
+) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        duct::server::run_from_listener(listener, auth)
+        duct::server::run_from_listener(listener, auth, proxy_config)
             .await
             .unwrap();
     });
@@ -499,5 +508,243 @@ async fn test_e2e_auth_disabled_backward_compat() {
     assert!(
         response.contains("200 OK"),
         "expected 200 OK (auth disabled), got: {response}"
+    );
+}
+
+// ── /proxy transparent relay tests ──
+
+/// Mock upstream: reads request headers + Content-Length body, returns a canned
+/// JSON response echoing method / path / authorization / body.
+async fn start_proxy_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let first = head.lines().next().unwrap_or("").to_string();
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("GET");
+                let path = parts.get(1).copied().unwrap_or("/");
+                let authz = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .and_then(|l| l.split_once(':'))
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                let clen: usize = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|l| l.split_once(':'))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = buf[header_end..].to_vec();
+                while body.len() < clen {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                let body_str = String::from_utf8_lossy(&body).to_string();
+                let resp_body = format!(
+                    "{{\"method\":\"{method}\",\"path\":\"{path}\",\"authorization\":\"{authz}\",\"body\":\"{body_str}\"}}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// Read a full HTTP response until the server closes the connection.
+async fn read_response(conn: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let _ = conn.read_to_end(&mut buf).await;
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+#[tokio::test]
+async fn test_proxy_get_passthrough_and_path_rewrite() {
+    let up = start_proxy_upstream().await;
+    let cfg = ProxyConfig::from_pairs(vec![format!("goproxy=http://127.0.0.1:{up}")]).unwrap();
+    let duct = start_duct_full(None, cfg).await;
+
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    conn.write_all(b"GET /proxy/goproxy/foo/@v/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(resp.contains("200 OK"), "expected 200, got: {resp}");
+    assert!(
+        resp.contains(r#""path":"/foo/@v/list""#),
+        "path rewrite wrong: {resp}"
+    );
+    assert!(resp.contains(r#""method":"GET""#));
+}
+
+#[tokio::test]
+async fn test_proxy_post_body_forwarded() {
+    let up = start_proxy_upstream().await;
+    let cfg = ProxyConfig::from_pairs(vec![format!("aiproxy=http://127.0.0.1:{up}")]).unwrap();
+    let duct = start_duct_full(None, cfg).await;
+
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    let body = "{\"prompt\":\"hi\"}";
+    let req = format!(
+        "POST /proxy/aiproxy/v1/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    conn.write_all(req.as_bytes()).await.unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(resp.contains("200 OK"), "expected 200, got: {resp}");
+    assert!(resp.contains(r#""method":"POST""#));
+    assert!(resp.contains(r#""path":"/v1/chat""#));
+    assert!(resp.contains("prompt"), "body not forwarded: {resp}");
+}
+
+#[tokio::test]
+async fn test_proxy_authorization_passed_through() {
+    let up = start_proxy_upstream().await;
+    let cfg = ProxyConfig::from_pairs(vec![format!("aiproxy=http://127.0.0.1:{up}")]).unwrap();
+    let duct = start_duct_full(None, cfg).await;
+
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    conn.write_all(
+        b"GET /proxy/aiproxy/v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sk-test\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(
+        resp.contains("Bearer sk-test"),
+        "Authorization not passed: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn test_proxy_unknown_name_404() {
+    let up = start_proxy_upstream().await;
+    let cfg = ProxyConfig::from_pairs(vec![format!("goproxy=http://127.0.0.1:{up}")]).unwrap();
+    let duct = start_duct_full(None, cfg).await;
+
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    conn.write_all(b"GET /proxy/nope/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(resp.contains("404"), "expected 404, got: {resp}");
+}
+
+#[tokio::test]
+async fn test_proxy_unconfigured_404() {
+    let duct = start_duct().await; // empty proxy table
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    conn.write_all(b"GET /proxy/goproxy/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(resp.contains("404"), "expected 404, got: {resp}");
+}
+
+#[tokio::test]
+async fn test_proxy_bypasses_duct_auth() {
+    let up = start_proxy_upstream().await;
+    let cfg = ProxyConfig::from_pairs(vec![format!("goproxy=http://127.0.0.1:{up}")]).unwrap();
+    let auth = AuthConfig {
+        username: "alice".to_string(),
+        password: "p@ss123".to_string(),
+    };
+    let duct = start_duct_full(Some(auth), cfg).await;
+
+    // No Proxy-Authorization: /proxy must still work (auth handled by upstream).
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    conn.write_all(b"GET /proxy/goproxy/foo HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(
+        resp.contains("200 OK"),
+        "/proxy should bypass duct auth, got: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn test_proxy_upstream_unreachable_502() {
+    let cfg = ProxyConfig::from_pairs(vec!["goproxy=http://127.0.0.1:1".to_string()]).unwrap();
+    let duct = start_duct_full(None, cfg).await;
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    conn.write_all(b"GET /proxy/goproxy/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(
+        resp.contains("502") || resp.contains("504"),
+        "expected 502/504, got: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn test_proxy_sse_stream_passthrough() {
+    // Upstream emits an SSE stream (chunked, no Content-Length) in two flushes.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        let chunk = |data: &str| format!("{:x}\r\n{}\r\n", data.len(), data);
+        let _ = stream.write_all(chunk("data: first\n\n").as_bytes()).await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = stream.write_all(chunk("data: second\n\n").as_bytes()).await;
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+        let _ = stream.flush().await;
+    });
+
+    let cfg = ProxyConfig::from_pairs(vec![format!("aiproxy=http://127.0.0.1:{up}")]).unwrap();
+    let duct = start_duct_full(None, cfg).await;
+    let mut conn = tokio::net::TcpStream::connect(duct).await.unwrap();
+    conn.write_all(b"GET /proxy/aiproxy/v1/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut conn).await;
+    assert!(
+        resp.contains("text/event-stream"),
+        "SSE content-type lost: {resp}"
+    );
+    assert!(resp.contains("data: first"), "first SSE event lost: {resp}");
+    assert!(
+        resp.contains("data: second"),
+        "second SSE event lost: {resp}"
     );
 }

@@ -89,6 +89,79 @@ sudo systemctl start duct
 
 更改监听地址或端口后执行 `sudo systemctl daemon-reload && sudo systemctl restart duct`。
 
+## `/proxy/<name>` 透明转发网关
+
+duct 可按 `name` 把 `/proxy/<name>/<rest>` 流式转发到固定配置的上游，用于让宿主经 duct 访问其网络可达的上游（如内网 Go module 镜像、AI provider）。
+
+```bash
+# 命令行（可重复 --proxy）
+duct --proxy goproxy=https://mirrors.wps.cn/go/ --proxy aiproxy=https://api.example.com/
+
+# 或环境变量（逗号分隔的 name=url）
+DUCT_PROXY="goproxy=https://mirrors.wps.cn/go/,aiproxy=https://api.example.com/" duct
+```
+
+systemd 服务可将上游写入 `/etc/duct/env`：
+
+```bash
+sudo tee -a /etc/duct/env << 'EOF'
+DUCT_PROXY=goproxy=https://mirrors.wps.cn/go/
+EOF
+sudo systemctl daemon-reload && sudo systemctl restart duct
+```
+
+要点：
+
+- 未知 `<name>` 或未配置任何上游时返回 `404`；拒绝 `..` 越界路径（400）。
+- **不做认证**：`/proxy/*` 不受 `--user`/`--passwd` 约束；客户端的 `Authorization` 原样转给上游、由上游校验。是否需要认证由接入方自行处理。
+- **不做缓存**：每次请求回源；不透传/不追随上游重定向（状态码原样返回）；上游不可达 → 502，超时 → 504。
+- 只转发到固定配置的上游，不是任意 host 的开放代理。
+- Go 侧示例：`GOPROXY=http://127.0.0.1:11088/proxy/goproxy,https://goproxy.cn,direct`（私有模块按需设 `GONOSUMDB`）。
+
+验证：
+
+```bash
+# 认证由上游处理：Authorization 原样透传
+curl -H 'Authorization: Bearer <key>' http://127.0.0.1:11088/proxy/aiproxy/v1/models
+```
+
+注意：`mirrors.wps.cn/go/` 实测**不服务** `ksogit.kingsoft.net/*` 私有模块（返回 200 空 body，Go 不会回落），因此不要把 `/proxy/goproxy` 当作私有模块解法。私有模块走 `direct` + `?go-get=1` + git over SSH，用带认证的 `HTTPS_PROXY=http://user:pass@127.0.0.1:11088` 即可。
+
+## SASE 容器接线（yunshu podman）
+
+容器内 `/opt/duct/chrome` 由宿主 bind mount 覆盖为新版 duct，配置放在 `~/.config/yunshu/duct.env`：
+
+```bash
+# ~/.config/yunshu/duct.env（仅 root/本人可读）
+DUCT_USER=...
+DUCT_PASSWD=...
+DUCT_PROXY=aiproxy=https://ai-kas.kso.net/codeplan
+```
+
+`nixos-config/hosts/common/yunshu-vpn.nix` 用 `-v ~/.local/lib/duct/duct-v1:/opt/duct/chrome:ro` 挂入。
+
+**二进制必须静态链接**：容器是 Ubuntu 22.04（glibc 2.35），Nix 默认构建产物的 ELF 解释器指向 `/nix/store/.../ld-linux`（glibc 2.42），容器里不存在，会报 `No such file or directory` 起不来。用 musl 目标构建：
+
+```bash
+# 在带 Nix musl 交叉 gcc 的 shell 里（rustup 的 musl target 已装）
+nix shell nixpkgs#legacyPackages.x86_64-linux.pkgsCross.musl64.stdenv.cc -c bash -c '
+  export PATH="$HOME/.cargo/bin:$PATH"
+  MUSL_GCC=$(command -v x86_64-unknown-linux-musl-gcc)
+  CC_x86_64_unknown_linux_musl="$MUSL_GCC" \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_GCC" \
+  cargo build --release --target x86_64-unknown-linux-musl
+'
+install -m 755 target/x86_64-unknown-linux-musl/release/duct ~/.local/lib/duct/duct-v1
+# 升级二进制后重启容器：systemctl --user restart yunshu-vpn.service
+```
+
+验证（生产端口 11088）：
+
+```bash
+curl http://127.0.0.1:11088/healthz
+curl -H 'Authorization: Bearer <wpsai-key>' http://127.0.0.1:11088/proxy/aiproxy/v1/models
+```
+
 ## WSL2 systemd 支持
 
 在 `/etc/wsl.conf` 中启用：

@@ -3,6 +3,7 @@ use std::env;
 use std::os::unix::process::CommandExt;
 
 use duct::auth::AuthConfig;
+use duct::proxy::ProxyConfig;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,6 +40,11 @@ struct Cli {
     /// Must be used together with --user.
     #[arg(long, env = "DUCT_PASSWD", requires = "user")]
     passwd: Option<String>,
+
+    /// Upstream for the /proxy/<name> transparent relay, as name=url (repeatable).
+    /// Can also be set via DUCT_PROXY as comma-separated name=url pairs.
+    #[arg(long = "proxy", env = "DUCT_PROXY", value_delimiter = ',')]
+    proxy: Vec<String>,
 }
 
 #[tokio::main]
@@ -49,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
         username: user,
         password: passwd,
     });
+
+    let proxy_config = ProxyConfig::from_pairs(cli.proxy.clone())?;
 
     if let Some(ref disguise) = cli.disguise {
         let exe = env::current_exe()?;
@@ -97,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    tracing::info!(%addr, auth = auth.is_some(), "starting duct");
+    tracing::info!(%addr, auth = auth.is_some(), proxy_routes = proxy_config.targets.len(), "starting duct");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    duct::server::run_from_listener(listener, auth).await
+    duct::server::run_from_listener(listener, auth, proxy_config).await
 }

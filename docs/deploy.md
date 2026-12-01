@@ -138,12 +138,11 @@ DUCT_PASSWD=...
 DUCT_PROXY=aiproxy=https://ai-kas.kso.net/codeplan
 ```
 
-`nixos-config/hosts/common/yunshu-vpn.nix` 用 `-v ~/.local/lib/duct/duct-v1:/opt/duct/chrome:ro` 挂入。
+**二进制来自 GitHub Release，由 Nix 校验后挂入容器**。`nixos-config/hosts/common/yunshu-vpn.nix` 用 `pkgs.fetchurl` 拉取 CI 产出的 musl 静态 tarball，校验 sha256、解包到 Nix store，再 `-v <store>/bin/duct:/opt/duct/chrome:ro` 挂入。升级只需改 `ductVersion` 与 `hash`，`nrb` 重建即可。
 
-**二进制必须静态链接**：容器是 Ubuntu 22.04（glibc 2.35），Nix 默认构建产物的 ELF 解释器指向 `/nix/store/.../ld-linux`（glibc 2.42），容器里不存在，会报 `No such file or directory` 起不来。用 musl 目标构建：
+**为什么必须是 musl 静态产物**：容器是 Ubuntu 22.04（glibc 2.35），Nix 默认构建产物的 ELF 解释器指向 `/nix/store/.../ld-linux`（glibc 2.42），容器里不存在，会报 `No such file or directory` 起不来。CI workflow（`.github/workflows/release.yml`）已固定用 musl 目标构建并校验无 ELF INTERP，本地开发一般不需要再手工构建；如需本地复现：
 
 ```bash
-# 在带 Nix musl 交叉 gcc 的 shell 里（rustup 的 musl target 已装）
 nix shell nixpkgs#legacyPackages.x86_64-linux.pkgsCross.musl64.stdenv.cc -c bash -c '
   export PATH="$HOME/.cargo/bin:$PATH"
   MUSL_GCC=$(command -v x86_64-unknown-linux-musl-gcc)
@@ -151,8 +150,13 @@ nix shell nixpkgs#legacyPackages.x86_64-linux.pkgsCross.musl64.stdenv.cc -c bash
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_GCC" \
   cargo build --release --target x86_64-unknown-linux-musl
 '
-install -m 755 target/x86_64-unknown-linux-musl/release/duct ~/.local/lib/duct/duct-v1
-# 升级二进制后重启容器：systemctl --user restart yunshu-vpn.service
+```
+
+CI 产物（tag `v<version>` 触发 `.github/workflows/release.yml`）：`https://github.com/Slothtron/duct/releases`，asset 为 `duct-<version>-x86_64-unknown-linux-musl.tar.gz` + 同名 `.sha256`。手工下载校验：
+
+```bash
+gh release download v0.2.0 --repo Slothtron/duct
+sha256sum -c duct-0.2.0-x86_64-unknown-linux-musl.tar.gz.sha256
 ```
 
 验证（生产端口 11088）：

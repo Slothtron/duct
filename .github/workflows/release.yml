@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
   # Real release: tag v<version>, e.g. v0.2.0.
   push:
+    branches:
+      - feat/proxy-gateway # TEMP: dry-run trigger, removed after verification
     tags:
       - "v*"
 
